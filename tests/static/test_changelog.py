@@ -37,6 +37,12 @@ class ChangelogSynchronizationTests(unittest.TestCase):
     def test_unrelated_change_does_not_require_changelog(self) -> None:
         self.assertEqual([], missing_changelog_update(["notes/scratch.md"]))
 
+    def test_old_entry_cannot_cover_a_new_change(self) -> None:
+        base = "## [Unreleased]\n### Fixed\n- Previous change.\n## [1.0.0]\nOld"
+        self.assertFalse(unreleased_has_changes(base.replace("Old", "New"), base))
+        self.assertFalse(unreleased_has_changes(base.replace("Fixed", "Changed"), base))
+        self.assertTrue(unreleased_has_changes(base.replace("Previous", "Current"), base))
+
     def test_unreleased_requires_substantive_content(self) -> None:
         self.assertFalse(
             unreleased_has_changes(

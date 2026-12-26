@@ -31,8 +31,23 @@ TEXT_NAMES = {".gitattributes", ".gitignore", "LICENSE", "VERSION"}
 SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", ".test-runs"}
 
 
+def is_link(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
 def canonical_bytes(path: Path) -> bytes:
-    data = path.read_bytes()
+    if is_link(path) or not path.is_file():
+        raise ValueError(f"Expected a regular file: {path}")
+    return canonical_data(path, path.read_bytes())
+
+
+def canonical_data(path: Path, data: bytes) -> bytes:
     if path.suffix.lower() in TEXT_SUFFIXES or path.name in TEXT_NAMES:
         return data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     return data
@@ -55,20 +70,23 @@ def raw_file_sha256(path: Path) -> str:
 
 
 def iter_tree_files(root: Path) -> list[Path]:
+    if is_link(root) or not root.is_dir():
+        raise ValueError(f"Tree root must be a real directory: {root}")
     files: list[Path] = []
-    for path in root.rglob("*"):
-        relative = path.relative_to(root)
-        if any(part in SKIP_DIRS for part in relative.parts):
-            continue
-
-        mode = path.lstat().st_mode
-        is_junction = getattr(path, "is_junction", lambda: False)()
-        if stat.S_ISLNK(mode) or is_junction:
-            raise ValueError(f"Tree contains a symbolic link or junction: {relative}")
-        if stat.S_ISREG(mode):
-            files.append(path)
-        elif not stat.S_ISDIR(mode):
-            raise ValueError(f"Tree contains an unsupported special file: {relative}")
+    directories = [root]
+    while directories:
+        for path in directories.pop().iterdir():
+            relative = path.relative_to(root)
+            if is_link(path):
+                raise ValueError(f"Tree contains a symbolic link or junction: {relative}")
+            mode = path.lstat().st_mode
+            if stat.S_ISREG(mode):
+                files.append(path)
+            elif stat.S_ISDIR(mode):
+                if path.name not in SKIP_DIRS:
+                    directories.append(path)
+            else:
+                raise ValueError(f"Tree contains an unsupported special file: {relative}")
 
     return sorted(files, key=lambda path: path.relative_to(root).as_posix())
 
@@ -90,8 +108,12 @@ def tree_records(root: Path) -> list[dict[str, str | int]]:
 def canonical_tree_sha256(root: Path) -> str:
     if not root.is_dir():
         raise ValueError(f"Tree root is not a directory: {root}")
+    return tree_digest(tree_records(root))
+
+
+def tree_digest(records: list[dict[str, str | int]]) -> str:
     digest = hashlib.sha256(b"build-engineering-harness-tree-v1\0")
-    for record in tree_records(root):
+    for record in sorted(records, key=lambda row: str(row["path"])):
         digest.update(str(record["path"]).encode("utf-8"))
         digest.update(b"\0")
         digest.update(str(record["size"]).encode("ascii"))

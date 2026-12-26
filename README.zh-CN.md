@@ -120,9 +120,10 @@ $version = "v0.3.4-beta"
 $repository = "NaCr05/build-engineering-harness-skill"
 $signerWorkflow = "$repository/.github/workflows/validate.yml"
 $assetBase = "build-engineering-harness-$version"
-$assets = Join-Path $env:TEMP "$assetBase-assets"
+$assets = Join-Path $env:TEMP "$assetBase-$([Guid]::NewGuid())"
 New-Item -ItemType Directory -Force -Path $assets | Out-Null
 gh release download $version --repo $repository --dir $assets --pattern "$assetBase*" --pattern "install*"
+if ($LASTEXITCODE -ne 0) { throw "Release download failed." }
 
 Get-ChildItem -LiteralPath $assets -File | ForEach-Object {
     gh attestation verify $_.FullName --repo $repository --source-ref "refs/tags/$version" --signer-workflow $signerWorkflow
@@ -130,6 +131,7 @@ Get-ChildItem -LiteralPath $assets -File | ForEach-Object {
 }
 
 & "$assets\install.ps1" -Version $version -AssetDir $assets -DryRun
+if ($LASTEXITCODE -ne 0) { throw "Dry run failed." }
 & "$assets\install.ps1" -Version $version -AssetDir $assets
 ```
 
@@ -158,6 +160,8 @@ sh "$assets/install.sh" --version "$version" --asset-dir "$assets"
 </details>
 
 安装器遵循 `CODEX_HOME`；未设置时使用用户目录下的 `.codex`。升级会先备份旧版本，失败时自动恢复。安装或升级后请新建一个 Codex 任务，让 Skill 列表重新加载。
+
+使用仓库源码时，`install_skill.py --version` 下载后会通过 [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify) 逐一验证六项资产。使用 `--asset-dir` 时，运行安装器前应自行核验来源。重复安装内容完全一致的文件会返回 `unchanged`，不会新增备份。回滚期间若目标目录被另一个进程占用，安装器会保留现场和原备份。意外中断后，请先排除仍在运行的安装任务，并检查 `.beh-backup-*` 目录，再移除残留的空目录 `.beh-install.lock`。
 
 ## 常用 Prompt
 

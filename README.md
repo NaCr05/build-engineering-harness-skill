@@ -121,9 +121,10 @@ $version = "v0.3.4-beta"
 $repository = "NaCr05/build-engineering-harness-skill"
 $signerWorkflow = "$repository/.github/workflows/validate.yml"
 $assetBase = "build-engineering-harness-$version"
-$assets = Join-Path $env:TEMP "$assetBase-assets"
+$assets = Join-Path $env:TEMP "$assetBase-$([Guid]::NewGuid())"
 New-Item -ItemType Directory -Force -Path $assets | Out-Null
 gh release download $version --repo $repository --dir $assets --pattern "$assetBase*" --pattern "install*"
+if ($LASTEXITCODE -ne 0) { throw "Release download failed." }
 
 Get-ChildItem -LiteralPath $assets -File | ForEach-Object {
     gh attestation verify $_.FullName --repo $repository --source-ref "refs/tags/$version" --signer-workflow $signerWorkflow
@@ -131,6 +132,7 @@ Get-ChildItem -LiteralPath $assets -File | ForEach-Object {
 }
 
 & "$assets\install.ps1" -Version $version -AssetDir $assets -DryRun
+if ($LASTEXITCODE -ne 0) { throw "Dry run failed." }
 & "$assets\install.ps1" -Version $version -AssetDir $assets
 ```
 
@@ -159,6 +161,8 @@ sh "$assets/install.sh" --version "$version" --asset-dir "$assets"
 </details>
 
 The installer honors `CODEX_HOME` and otherwise uses `.codex` under the user home directory. Upgrades first retain a backup and automatically restore it on failure. Start a new Codex task after installing or upgrading so the Skill catalog can refresh.
+
+In the source checkout, downloading with `install_skill.py --version` verifies all six assets via [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify). For `--asset-dir`, verify the source yourself before running any installer. Reinstalling identical files reports `unchanged` and creates no backup. If a different process occupies the destination during rollback, both its files and the previous backup are preserved. After a crash, check for an active writer and inspect any `.beh-backup-*` directory before removing a stale, empty `.beh-install.lock` directory.
 
 ## Common prompts
 

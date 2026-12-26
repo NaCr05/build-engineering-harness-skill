@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Verify each downloaded asset against the repository, tag and publishing workflow. Align dry-run target checks with real installs.
+- Leave identical installations untouched. Protect local changes, competing writers and rollback backups.
+- Build the six assets together in a clean staging directory. Refuse unexpected files and restore the previous build on replacement failure.
+- Check historical scenario inputs at the recorded Git revision and compare selected inputs with the current tree. Verify installation provenance and require a new unreleased entry for release-relevant work.
+
 ### Changed
 
 - Added bilingual README diagrams for Skill inputs, outcomes, approval, and verification, with a source-linked historical audit example and editable Archify specifications.

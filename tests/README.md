@@ -61,7 +61,9 @@ For historical Schema-v1 runs, do not invent missing model, timing, usage, or ru
 
 Never overwrite, rename, or delete a committed directory under `tests/scenarios/*/runs/`. Add a new unique `run-id` directory and update only `scenario.json.release_run` when a later passing run should support a release. Pull-request CI compares the branch with its base and rejects modifications or deletions under run history.
 
-The release validator validates every stored run for schema and internal consistency. Only the manifest-selected `release_run` must pass; failed historical runs may remain as honest evidence.
+The release validator validates every stored run for schema and internal consistency. Use a full Git checkout for `--release`. Historical inputs are read from each recorded ancestor commit without running old code. The selected input hashes must also match the current checkout. Each response and both isolation bundles are rechecked.
+
+Only the manifest-selected `release_run` must pass. Failed historical runs may remain as honest evidence.
 
 Raw responses may replace local absolute paths with neutral placeholders before their first commit. Do not rewrite substantive findings after commit. Changing the Skill, prompt, fixture, or expected findings requires a new run rather than changing history.
 
@@ -89,7 +91,7 @@ A run passes only when all hard gates pass, the total is at least 8/10, and evid
 
 Build the six deterministic release assets, then invoke `scripts/install_skill.py --asset-dir <dist> --codex-home <isolated> --dry-run` and the non-dry-run path against a disposable Codex home. Never aim an installer test at the active user Skill catalog.
 
-The installer verifies its manifest, all three installer assets, the ZIP checksum, archive layout, every packaged file, and the package tree before replacing a target. Upgrade tests must prove that the prior target is backed up and that an injected post-backup failure restores it.
+The installer verifies its manifest, all three installer assets, the ZIP checksum, archive layout, every packaged file, and the package tree before replacing a target. Reinstalling identical content must leave the target intact without a backup. Upgrade tests must prove that changed files are backed up, that an injected failure restores the previous target, and that a concurrent writer cannot lose its files during rollback.
 
 The recorded result is [`installation/result.json`](installation/result.json), and the content-addressed fresh-agent output is [`installation/agent-response.md`](installation/agent-response.md). The result binds the source commit, archive, checksum, manifest, three installers, source tree, installed tree, and agent response. It does not claim that the Codex desktop Skill catalog refresh was automated.
 
