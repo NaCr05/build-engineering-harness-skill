@@ -5,18 +5,27 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import io
 import json
+import math
 import re
+import stat
+import subprocess
 import sys
 import tempfile
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 from urllib.parse import unquote
 
-from build_release_package import build_release_artifacts
+from build_release_package import build_release_artifacts, validate_source_commit
 from evidence_hashes import (
+    canonical_data,
     canonical_file_sha256,
+    is_link,
+    sha256_bytes,
+    tree_digest,
     canonical_tree_sha256,
     iter_tree_files,
     named_digest_sha256,
@@ -689,6 +698,14 @@ def load_json(path: Path, issues: list[Issue], rel: Path, code: str) -> dict | N
     return data
 
 
+def scenario_input(manifest: dict, field: str) -> str:
+    value = manifest.get(field)
+    if (not isinstance(value, str) or not value or "\\" in value or ":" in value
+            or any(part in ("", ".", "..") for part in value.split("/"))):
+        raise ValueError(f"invalid {field} path")
+    return value
+
+
 def check_scenarios(root: Path, issues: list[Issue]) -> None:
     scenarios_root = root / "tests/scenarios"
     required_fields = {
@@ -742,7 +759,9 @@ def check_scenarios(root: Path, issues: list[Issue]) -> None:
                 rel,
                 "Forward-test scenarios must be read-only with mutation forbidden.",
             )
-        if set(data.get("hard_gates", [])) != HARD_GATES:
+        gates = data.get("hard_gates")
+        if (not isinstance(gates, list) or not all(isinstance(gate, str) for gate in gates)
+                or len(gates) != len(HARD_GATES) or set(gates) != HARD_GATES):
             add_issue(
                 issues,
                 "error",
@@ -767,20 +786,10 @@ def check_scenarios(root: Path, issues: list[Issue]) -> None:
                 rel,
                 "Expected findings and forbidden behavior must be non-empty.",
             )
-        for field in ("fixture", "prompt", "expected"):
-            value = data.get(field)
-            if not isinstance(value, str) or not (scenario_dir / value).exists():
-                add_issue(
-                    issues,
-                    "error",
-                    "SCENARIO_REFERENCE",
-                    rel,
-                    f"Scenario {field} does not resolve: {value}",
-                )
-        fixture_value = data.get("fixture")
-        fixture_dir = scenario_dir / fixture_value if isinstance(fixture_value, str) else None
-        if fixture_dir and fixture_dir.is_dir() and not any(fixture_dir.rglob("*")):
-            add_issue(issues, "error", "SCENARIO_EMPTY_FIXTURE", rel, "Fixture is empty.")
+        try:
+            _scenario_hashes(scenario_dir, data)
+        except (ValueError, OSError, RuntimeError) as exc:
+            add_issue(issues, "error", "SCENARIO_REFERENCE", rel, str(exc))
         runs_dir = data.get("runs_dir")
         release_run = data.get("release_run")
         if runs_dir != "runs" or not (scenario_dir / "runs").is_dir():
@@ -826,6 +835,71 @@ def check_hash_value(
             result_path,
             f"{label} does not match the current canonical artifact.",
         )
+
+
+def _scenario_hashes(directory: Path, manifest: dict) -> dict[str, str]:
+    paths = {}
+    for field in ("fixture", "prompt", "expected"):
+        path = directory / scenario_input(manifest, field)
+        if not path.resolve().is_relative_to(directory.resolve()) or is_link(path):
+            raise ValueError(f"Scenario {field} must stay within the scenario directory.")
+        paths[field] = path
+    if not iter_tree_files(paths["fixture"]):
+        raise ValueError("The fixture must contain files.")
+    return {
+        "prompt_sha256": canonical_file_sha256(paths["prompt"]),
+        "expected_sha256": canonical_file_sha256(paths["expected"]),
+        "fixture_tree_sha256": canonical_tree_sha256(paths["fixture"]),
+    }
+
+
+def historical_inputs(root: Path, commit: str, scenario_id: str) -> dict[str, str]:
+    """Read immutable Git blobs in memory, without checking out or executing old code."""
+    if not (root / ".git").exists() or not COMMIT_PATTERN.fullmatch(commit):
+        raise ValueError("a Git checkout and full source commit are required")
+    git = ["git", "-C", str(root)]
+    subprocess.run(git + ["merge-base", "--is-ancestor", commit, "HEAD"],
+                   capture_output=True, check=True)
+    scenario = f"tests/scenarios/{scenario_id}"
+    manifest = json.loads(subprocess.check_output(
+        git + ["show", f"{commit}:{scenario}/scenario.json"], stderr=subprocess.PIPE,
+    ))
+    if not isinstance(manifest, dict) or manifest.get("id") != scenario_id:
+        raise ValueError("historical scenario identity is invalid")
+    prompt, expected, fixture = [
+        f"{scenario}/{scenario_input(manifest, field)}" for field in ("prompt", "expected", "fixture")
+    ]
+    skill = SKILL_REL.as_posix()
+    snapshot = subprocess.check_output(
+        git + ["archive", "--format=zip", commit, "--", skill, fixture, prompt, expected],
+        stderr=subprocess.PIPE,
+    )
+    with zipfile.ZipFile(io.BytesIO(snapshot)) as archive:
+        def content(name: str) -> bytes:
+            entry = archive.getinfo(name)
+            mode = entry.external_attr >> 16
+            if entry.is_dir() or (mode and not stat.S_ISREG(mode)):
+                raise ValueError(f"expected a regular Git file at {name}")
+            return canonical_data(Path(name), archive.read(entry))
+
+        def tree(prefix: str) -> str:
+            records = []
+            for entry in archive.infolist():
+                if entry.is_dir() or not entry.filename.startswith(prefix + "/"):
+                    continue
+                data = content(entry.filename)
+                records.append({"path": entry.filename[len(prefix) + 1:],
+                                "size": len(data), "sha256": sha256_bytes(data)})
+            if not records:
+                raise ValueError(f"missing historical inputs at {prefix}")
+            return tree_digest(records)
+
+        return {
+            "skill_tree_sha256": tree(skill),
+            "prompt_sha256": sha256_bytes(content(prompt)),
+            "expected_sha256": sha256_bytes(content(expected)),
+            "fixture_tree_sha256": tree(fixture),
+        }
 
 
 def check_scenario_provenance(
@@ -964,7 +1038,7 @@ def check_scenario_provenance(
             if not str(timing.get("unknown_reason", "")).strip():
                 add_issue(issues, "error", "RELEASE_TIMING", result_path, "Unknown timing needs an explicit reason.")
         else:
-            valid_timing = isinstance(timing.get("duration_ms"), int) and timing["duration_ms"] >= 0
+            valid_timing = type(timing.get("duration_ms")) is int and timing["duration_ms"] >= 0
             parsed_times: dict[str, dt.datetime] = {}
             for field in ("started_at", "finished_at"):
                 try:
@@ -973,7 +1047,7 @@ def check_scenario_provenance(
                     parsed_times[field] = parsed
                 except ValueError:
                     valid_timing = False
-            if len(parsed_times) == 2 and isinstance(timing.get("duration_ms"), int):
+            if len(parsed_times) == 2 and type(timing.get("duration_ms")) is int:
                 elapsed_ms = int(
                     (parsed_times["finished_at"] - parsed_times["started_at"]).total_seconds()
                     * 1000
@@ -995,8 +1069,9 @@ def check_scenario_provenance(
     else:
         values = [usage.get("input_tokens"), usage.get("output_tokens"), usage.get("cost_usd")]
         numbers_valid = all(
-            value is None or (isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0)
-            for value in values
+            value is None or (type(value) is int and value >= 0)
+            or (index == 2 and isinstance(value, float) and math.isfinite(value) and value >= 0)
+            for index, value in enumerate(values)
         )
         needs_reason = any(value is None for value in values)
         reason_present = isinstance(usage.get("unknown_reason"), str) and bool(usage["unknown_reason"].strip())
@@ -1050,26 +1125,34 @@ def check_scenario_provenance(
         )
         return
 
-    expected_path = scenario_dir / str(manifest.get("expected", "expected.md"))
-    prompt_path = scenario_dir / str(manifest.get("prompt", "prompt.md"))
-    fixture_path = scenario_dir / str(manifest.get("fixture", "repository-fixture"))
-    if not (
-        (root / SKILL_REL).is_dir()
-        and prompt_path.is_file()
-        and expected_path.is_file()
-        and response_path.is_file()
-        and fixture_path.is_dir()
-    ):
+    if is_link(response_path) or not response_path.is_file():
         return
-    hash_targets = {
-        "skill_tree_sha256": canonical_tree_sha256(root / SKILL_REL),
-        "prompt_sha256": canonical_file_sha256(prompt_path),
-        "expected_sha256": canonical_file_sha256(expected_path),
-        "response_sha256": canonical_file_sha256(response_path),
-        "fixture_tree_sha256": canonical_tree_sha256(fixture_path),
-    }
+    selected = run_id == manifest.get("release_run")
+    try:
+        if selected:
+            hash_targets = _scenario_hashes(scenario_dir, manifest)
+            hash_targets["skill_tree_sha256"] = canonical_tree_sha256(root / SKILL_REL)
+        else:
+            hash_targets = historical_inputs(root, str(provenance["source_commit"]), scenario_id)
+        hash_targets["response_sha256"] = canonical_file_sha256(response_path)
+    except (KeyError, OSError, ValueError, RuntimeError, zipfile.BadZipFile, subprocess.CalledProcessError) as exc:
+        code = "SCENARIO_REFERENCE" if selected else "RELEASE_PROVENANCE_COMMIT"
+        add_issue(issues, "error", code, result_path, f"Cannot verify evaluation inputs: {exc}")
+        return
     for label, actual in hash_targets.items():
         check_hash_value(issues, result_path, label, artifacts.get(label), actual)
+
+    if selected:
+        try:
+            baseline = historical_inputs(root, str(provenance["source_commit"]), scenario_id)
+        except (KeyError, OSError, ValueError, RuntimeError, zipfile.BadZipFile, subprocess.CalledProcessError) as exc:
+            add_issue(issues, "error", "RELEASE_PROVENANCE_COMMIT", result_path,
+                      f"Cannot verify recorded input commit: {exc}")
+        else:
+            for label, actual in baseline.items():
+                if actual != hash_targets[label]:
+                    add_issue(issues, "error", "RELEASE_PROVENANCE_COMMIT", result_path,
+                              f"{label} differs between the selected input commit and the candidate.")
 
     agent_bundle = named_digest_sha256(
         "build-engineering-harness-agent-input-v1",
@@ -1148,6 +1231,10 @@ def check_installation_provenance(
         )
         return
 
+    try:
+        validate_source_commit(root, source_commit)
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        add_issue(issues, "error", "RELEASE_INSTALLATION_COMMIT", result_path, str(exc))
     with tempfile.TemporaryDirectory() as directory:
         built = build_release_artifacts(
             root, Path(directory), source_commit, verify_source=False
@@ -1185,8 +1272,9 @@ def check_release_evidence(root: Path, issues: list[Issue]) -> None:
         )
         if manifest is None:
             continue
-        runs_dir = scenario_dir / str(manifest.get("runs_dir", "runs"))
-        if not runs_dir.is_dir():
+        # Never traverse an untrusted path supplied in the scenario manifest.
+        runs_dir = scenario_dir / "runs"
+        if is_link(runs_dir) or not runs_dir.is_dir():
             add_issue(
                 issues,
                 "error",
@@ -1195,7 +1283,10 @@ def check_release_evidence(root: Path, issues: list[Issue]) -> None:
                 "Append-only scenario run history is required for release.",
             )
             continue
-        run_dirs = sorted(path for path in runs_dir.iterdir() if path.is_dir())
+        run_dirs = sorted(path for path in runs_dir.iterdir() if not is_link(path) and path.is_dir())
+        if len(run_dirs) != len(list(runs_dir.iterdir())):
+            add_issue(issues, "error", "RELEASE_RUN_LAYOUT", runs_dir.relative_to(root),
+                      "Only real run directories are allowed.")
         if not run_dirs:
             add_issue(
                 issues,
@@ -1223,7 +1314,7 @@ def check_release_evidence(root: Path, issues: list[Issue]) -> None:
                     run_dir.relative_to(root),
                     "Each run directory must contain exactly response.md and result.json.",
                 )
-            if not response_path.is_file() or not read_text(response_path).strip():
+            if is_link(response_path) or not response_path.is_file() or not read_text(response_path).strip():
                 add_issue(
                     issues,
                     "error",
@@ -1231,7 +1322,7 @@ def check_release_evidence(root: Path, issues: list[Issue]) -> None:
                     response_path.relative_to(root),
                     "Raw scenario response is required for every recorded run.",
                 )
-            if not result_path.is_file():
+            if is_link(result_path) or not result_path.is_file():
                 add_issue(
                     issues,
                     "error",

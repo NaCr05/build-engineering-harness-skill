@@ -53,16 +53,24 @@ def missing_changelog_update(changed_paths: list[str]) -> list[str]:
     return relevant
 
 
-def unreleased_has_changes(content: str) -> bool:
+def unreleased_entries(content: str) -> set[str]:
     match = re.search(
         r"^## \[Unreleased\]\s*(.*?)(?=^## \[|\Z)",
         content.replace("\r\n", "\n"),
         re.MULTILINE | re.DOTALL,
     )
     if match is None:
-        return False
-    body = match.group(1).strip()
-    return bool(body) and body != "No unreleased changes."
+        return set()
+    return {
+        " ".join(line.split())
+        for line in match.group(1).splitlines()
+        if line.strip() and not line.lstrip().startswith(("#", "<!--"))
+        and line.strip() != "No unreleased changes."
+    }
+
+
+def unreleased_has_changes(content: str, previous: str = "") -> bool:
+    return bool(unreleased_entries(content) - unreleased_entries(previous))
 
 
 def git_changed_paths(root: Path, base_ref: str) -> list[str]:
@@ -123,7 +131,8 @@ def main() -> int:
     relevant = [path for path in changed_paths if is_release_relevant(path)]
     version_changed = "VERSION" in {normalize_path(path) for path in changed_paths}
     if relevant and not version_changed and not unreleased_has_changes(
-        (root / CHANGELOG_PATH).read_text(encoding="utf-8")
+        (root / CHANGELOG_PATH).read_text(encoding="utf-8"),
+        git_file_at_ref(root, args.base_ref, CHANGELOG_PATH),
     ):
         print(
             "ERROR: release-relevant changes without a version bump require a "
